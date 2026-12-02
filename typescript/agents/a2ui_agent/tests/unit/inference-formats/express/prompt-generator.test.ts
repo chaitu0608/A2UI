@@ -1,0 +1,1177 @@
+/*
+ * Copyright 2024 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import {fileURLToPath} from 'url';
+import {describe, it, expect} from 'vitest';
+import {AgentToRendererMessage} from '../../../../src/internal/web-core.js';
+import {loadBasicCatalog} from '../../../helpers/basic-catalogs.js';
+import {
+  catalogFromTestDocument,
+  loadConformanceCatalog,
+  readConformanceCatalog,
+} from '../../../helpers/conformance-catalogs.js';
+import {compileSurfaces, surface, text} from '../../../helpers/express.js';
+import {A2uiCatalogError} from '../../../../src/errors.js';
+import {ExpressPromptGenerator} from '../../../../src/inference-formats/express/prompt-generator.js';
+
+const basicCatalogV10 = loadBasicCatalog('1.0');
+const basicCatalogV09 = loadBasicCatalog('v0.9');
+const basicCatalogV091 = loadBasicCatalog('v0.9.1');
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+describe('ExpressPromptGenerator', () => {
+  describe('1. Golden files byte-for-byte check', () => {
+    it('generateBaseRules() for the v1.0 basic catalog matches express_base_rules.txt BYTE FOR BYTE', () => {
+      const goldenPath = path.resolve(
+        __dirname,
+        '../../../../../../../conformance/test_data/skills/express_base_rules.txt',
+      );
+      const expected = fs.readFileSync(goldenPath, 'utf8');
+
+      const generator = new ExpressPromptGenerator([basicCatalogV10]);
+      expect(generator.generateBaseRules()).toBe(expected);
+    });
+
+    it("names a component of the active catalogs in rule 15's root example", () => {
+      // The basic catalog's first container with a single child reference is `Card`.
+      expect(new ExpressPromptGenerator([basicCatalogV10]).generateBaseRules()).toContain(
+        'root = Card(...)',
+      );
+
+      // A catalog without such a container falls back to its first component, so a pruned
+      // catalog never shows a component the model can't use.
+      const textOnly = basicCatalogV10.withEntries([basicCatalogV10.components.get('Text')!], []);
+      const rules = new ExpressPromptGenerator([textOnly]).generateBaseRules();
+      expect(rules).toContain('root = Text(...)');
+      expect(rules).not.toContain('Card(');
+    });
+
+    it('teaches Event userMessage= in rule 8 for v1.0+ catalogs and omits it for v0.9 and v0.9.1', () => {
+      const v10Rules = new ExpressPromptGenerator([basicCatalogV10]).generateBaseRules();
+      expect(v10Rules).toContain('`Event(name, context?, userMessage=...)`');
+      expect(v10Rules).toContain('Event("reply", userMessage="Replying now")');
+      expect(v10Rules).toContain(
+        'Event("save_deal", {rep: $/form/rep}, userMessage=$/form/summary)',
+      );
+
+      for (const preV10Catalog of [basicCatalogV09, basicCatalogV091]) {
+        const preRules = new ExpressPromptGenerator([preV10Catalog]).generateBaseRules();
+        expect(preRules).toContain(
+          '8. Action events: represent server-side actions using the Event helper:\n   Event("save_deal", {rep: $/form/rep})',
+        );
+        expect(preRules).not.toContain('userMessage=');
+      }
+    });
+
+    it('generateCatalogInstructions() for the v1.0 basic catalog matches express_catalog_instructions.txt BYTE FOR BYTE', () => {
+      const goldenPath = path.resolve(
+        __dirname,
+        '../../../../../../../conformance/test_data/skills/express_catalog_instructions.txt',
+      );
+      const expected = fs.readFileSync(goldenPath, 'utf8');
+
+      const cat = basicCatalogV10;
+      const generator = new ExpressPromptGenerator([cat]);
+      const actual = generator.generateCatalogInstructions(cat);
+
+      expect(actual).toBe(expected);
+    });
+  });
+
+  describe('2. Catalog instructions for the conformance and v0.9 basic catalogs', () => {
+    it('generates expected instructions for simplified catalog v1.0', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const actual = generator.generateCatalogInstructions(cat);
+
+      const expected =
+        '## Positional Component Signatures\n\n' +
+        'Use these exact positional signatures to instantiate components. Do not output property keys:\n' +
+        '• Button(child (static), action (static))\n' +
+        '  - Description: A control that emits an action when pressed.\n' +
+        '• Card(child (static))\n' +
+        '  - Description: A container holding a single child.\n' +
+        '• Column(children)\n' +
+        '  - Description: A layout that stacks its children vertically.\n' +
+        '• Text(text, variant? (static))\n' +
+        '  - Description: Displays a run of text.\n' +
+        "  - variant: Must be one of: 'body', 'caption'\n\n" +
+        '## Positional Function Signatures\n\n' +
+        'Use these exact positional signatures to instantiate check rules or logic functions:\n' +
+        '• formatString(value)\n' +
+        '  - Description: Interpolates data model values into a template string.\n' +
+        '• openUrl(url)\n' +
+        "  - Description: Opens a URL in the renderer's browser or handler.\n" +
+        '• required(value)\n' +
+        '  - Description: Checks that the value is not null, undefined or empty.';
+
+      expect(actual).toBe(expected);
+    });
+
+    it('generates expected instructions for forms catalog v1.0', () => {
+      const cat = loadConformanceCatalog('forms_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const actual = generator.generateCatalogInstructions(cat);
+
+      const expected =
+        '## Positional Component Signatures\n\n' +
+        'Use these exact positional signatures to instantiate components. Do not output property keys:\n' +
+        '• TextField(label, value?, placeholder?, checks? (static))\n' +
+        "  - Description: A single line text input. It composes the protocol's Checkable mixin, so its validation checks travel in `@checks`.\n\n" +
+        '## Positional Function Signatures\n\n' +
+        'Use these exact positional signatures to instantiate check rules or logic functions:\n' +
+        '• regex(value, pattern)\n' +
+        '  - Description: Checks the value against a regular expression.\n' +
+        '• required(value)\n' +
+        '  - Description: Checks that the value is not null, undefined or empty.';
+
+      expect(actual).toBe(expected);
+    });
+
+    it('generates expected instructions for custom catalog v1.0', () => {
+      const cat = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const actual = generator.generateCatalogInstructions(cat);
+
+      const expected =
+        '## Positional Component Signatures\n\n' +
+        'Use these exact positional signatures to instantiate components. Do not output property keys:\n' +
+        '• Chart(values (static), caption?)\n' +
+        '  - Description: Plots a series of numbers.\n' +
+        '• Gauge(value (static))\n' +
+        '  - Description: Shows a single value on a scale.\n\n' +
+        '## Positional Function Signatures\n\n' +
+        'Use these exact positional signatures to instantiate check rules or logic functions:\n' +
+        '• percent(value)\n' +
+        '  - Description: Renders a ratio as a percentage string.';
+
+      expect(actual).toBe(expected);
+    });
+
+    it('generates expected instructions for basic catalog v0.9', () => {
+      const cat = basicCatalogV09;
+      const generator = new ExpressPromptGenerator([cat]);
+      const actual = generator.generateCatalogInstructions(cat);
+
+      expect(actual).toContain('• AudioPlayer(url, description?, weight? (static))');
+      expect(actual).toContain(
+        '• Button(child (component ID), variant? (static), action (static), weight? (static), checks? (static))',
+      );
+      expect(actual).toContain(
+        '• TextField(label, value?, variant? (static), validationRegexp? (static), weight? (static), checks? (static))',
+      );
+    });
+  });
+
+  describe('3. Substring expectations from conformance prompt_generator.yaml', () => {
+    it('test_express_snippet_names_every_function_of_the_catalog', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('formatString');
+      expect(snippet).toContain('openUrl');
+    });
+
+    it('test_express_snippet_omits_a_pruned_component', () => {
+      // Create a simplified catalog schema pruned to Text
+      const schema = readConformanceCatalog('simplified_catalog_v1_0.json');
+      const prunedSchema = {
+        ...schema,
+        components: {
+          Text: schema.components.Text,
+        },
+      };
+      const cat = catalogFromTestDocument(prunedSchema);
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('Text(');
+      expect(snippet).not.toContain('Button(');
+      expect(snippet).not.toContain('Card(');
+      expect(snippet).not.toContain('Column(');
+    });
+
+    it('test_express_snippet_omits_a_pruned_function', () => {
+      // Create a simplified catalog schema pruned to formatString function
+      const schema = readConformanceCatalog('simplified_catalog_v1_0.json');
+      const prunedSchema = {
+        ...schema,
+        functions: {
+          formatString: schema.functions.formatString,
+        },
+      };
+      const cat = catalogFromTestDocument(prunedSchema);
+      const generator = new ExpressPromptGenerator([cat]);
+      const instructions = generator.generateCatalogInstructions();
+
+      expect(instructions).toContain('formatString');
+      expect(instructions).not.toContain('openUrl');
+    });
+
+    it('test_express_snippet_names_both_catalogs_and_their_ids', () => {
+      const cat1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const cat2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat1, cat2]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('conformance/simplified');
+      expect(snippet).toContain('conformance/custom');
+      expect(snippet).toContain('Text(');
+      expect(snippet).toContain('Column(');
+      expect(snippet).toContain('Chart(');
+      expect(snippet).toContain('Gauge(');
+      expect(snippet).toContain('openUrl');
+      expect(snippet).toContain('percent');
+    });
+
+    it('test_express_snippet_renders_supplied_examples', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const examples: Record<string, AgentToRendererMessage[]> = {
+        [cat.id]: [
+          {
+            version: '1.0',
+            createSurface: {
+              surfaceId: 's1',
+              catalogId: 'conformance/simplified',
+            },
+          },
+          {
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 's1',
+              components: [
+                {
+                  id: 'root',
+                  component: 'Text',
+                  text: 'Hello',
+                },
+              ],
+            },
+          },
+        ] as AgentToRendererMessage[],
+      };
+      const generator = new ExpressPromptGenerator([cat], examples);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('surface("s1")');
+      expect(snippet).toContain('root = Text("Hello")');
+    });
+
+    it('test_express_snippet_without_examples_carries_no_example', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('Text(');
+      expect(snippet).not.toContain('surface("s1")');
+      expect(snippet).not.toContain('root = Text("Hello")');
+    });
+
+    it('test_express_snippet_names_its_sentinel_tag', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('<a2ui>');
+      expect(snippet).toContain('</a2ui>');
+      expect(snippet).not.toContain('<a2ui-json>');
+    });
+
+    it('test_express_snippet_describes_positional_signatures', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('Text(');
+      expect(snippet).toContain('Button(');
+      expect(snippet).toContain('Card(');
+      expect(snippet).toContain('Column(');
+    });
+
+    it('test_express_snippet_describes_only_the_allowed_envelopes', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat], undefined, [
+        'createSurface',
+        'updateComponents',
+      ]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('surface(');
+      expect(snippet).not.toContain('deleteSurface(');
+    });
+
+    it('test_express_snippet_describes_every_envelope_without_an_allowlist', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('surface(');
+      expect(snippet).toContain('deleteSurface(');
+      expect(snippet).toContain('$/');
+    });
+
+    it('test_express_snippet_is_deterministic', () => {
+      const cat1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const cat2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const examples: Record<string, AgentToRendererMessage[]> = {
+        [cat1.id]: [
+          {
+            version: '1.0',
+            createSurface: {
+              surfaceId: 's1',
+              catalogId: 'conformance/simplified',
+            },
+          },
+          {
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 's1',
+              components: [
+                {
+                  id: 'root',
+                  component: 'Text',
+                  text: 'Hello',
+                },
+              ],
+            },
+          },
+        ] as AgentToRendererMessage[],
+      };
+      const gen1 = new ExpressPromptGenerator([cat1, cat2], examples);
+      const gen2 = new ExpressPromptGenerator([cat1, cat2], examples);
+
+      const snippet1 = gen1.generate();
+      const snippet2 = gen2.generate();
+
+      expect(snippet1).toBe(snippet2);
+      expect(snippet1).toContain('Text(');
+      expect(snippet1).toContain('Chart(');
+    });
+
+    it('test_express_no_active_catalogs_is_an_error', () => {
+      expect(() => new ExpressPromptGenerator([])).toThrow(A2uiCatalogError);
+    });
+
+    it('stamps no catalogId on a system function call in an updateComponents example', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const components = [
+        {id: 'root', component: 'Column', children: {path: '/items', componentId: 'row'}},
+        {id: 'row', component: 'Text', text: {'@call': '@index'}},
+      ];
+      const examples = {
+        [cat.id]: [{version: '1.0', updateComponents: {surfaceId: 's1', components}}],
+      } as Record<string, AgentToRendererMessage[]>;
+      const snippet = new ExpressPromptGenerator([cat], examples).generate();
+      expect(snippet).toContain('Text(@index())');
+
+      const rawMarkdown =
+        '```json\n' +
+        JSON.stringify([{version: '1.0', updateComponents: {surfaceId: 's1', components}}]) +
+        '\n```';
+      const transformed = new ExpressPromptGenerator([cat]).transformExamples(rawMarkdown, cat);
+      expect(transformed).not.toContain('```json');
+      expect(transformed).toContain('Text(@index())');
+    });
+
+    it('B5: translates fenced json blocks containing updateComponents', () => {
+      const cat = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([cat]);
+      const rawMarkdown =
+        'Here is an example:\n' +
+        '```json\n' +
+        '[\n' +
+        '  {\n' +
+        '    "version": "v0.9",\n' +
+        '    "updateComponents": {\n' +
+        '      "surfaceId": "s1",\n' +
+        '      "components": [\n' +
+        '        {\n' +
+        '          "id": "root",\n' +
+        '          "component": "Text",\n' +
+        '          "text": "Hello"\n' +
+        '        }\n' +
+        '      ]\n' +
+        '    }\n' +
+        '  }\n' +
+        ']\n' +
+        '```\n' +
+        'Done.';
+
+      const transformed = generator.transformExamples(rawMarkdown, cat);
+      expect(transformed).not.toContain('```json');
+      expect(transformed).toContain('<a2ui>');
+      expect(transformed).toContain('surface("s1", update=true)');
+      expect(transformed).toContain('root = Text("Hello")');
+      expect(transformed).toContain('</a2ui>');
+    });
+
+    it('translates fenced v0.9 examples in catalog instructions', () => {
+      const doc = JSON.parse(
+        fs.readFileSync(
+          path.join(__dirname, '../../../../../../../catalogs/basic/v0_9/catalog.json'),
+          'utf8',
+        ),
+      );
+      const example = [surface('s1', basicCatalogV09.id), text('s1', 'Hello')];
+      doc.instructions = 'Example:\n```json\n' + JSON.stringify(example) + '\n```';
+      const cat = catalogFromTestDocument(doc);
+
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).not.toContain('```json');
+      const surfaces = compileSurfaces(instructions, cat);
+      expect(surfaces).toHaveLength(1);
+      expect(surfaces[0].id).toBe('s1');
+      expect(surfaces[0].components).toEqual([{id: 'root', component: 'Text', text: 'Hello'}]);
+    });
+
+    it('groups a multi-message fenced example by surface', () => {
+      const cat = basicCatalogV09;
+      const generator = new ExpressPromptGenerator([cat]);
+      // Two surfaces over interleaved messages; updates arrive in the reverse order.
+      const example = [
+        surface('s1', cat.id),
+        surface('s2', cat.id),
+        text('s2', 'World'),
+        text('s1', 'Hello'),
+      ];
+      const rawMarkdown = 'Example:\n```json\n' + JSON.stringify(example, null, 2) + '\n```';
+
+      const transformed = generator.transformExamples(rawMarkdown, cat);
+      expect(transformed).not.toContain('```json');
+      const surfaces = compileSurfaces(transformed, cat);
+      expect(surfaces).toHaveLength(2);
+      expect(surfaces[0].id).toBe('s1');
+      expect(surfaces[0].components).toEqual([{id: 'root', component: 'Text', text: 'Hello'}]);
+      expect(surfaces[1].id).toBe('s2');
+      expect(surfaces[1].components).toEqual([{id: 'root', component: 'Text', text: 'World'}]);
+    });
+  });
+
+  it('prompt lists both catalogs', () => {
+    const c1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+    const c2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+    const generator = new ExpressPromptGenerator([c1, c2]);
+    const instructions = generator.generateCatalogInstructions();
+    expect(instructions).toContain(`# Catalog: ${c1.id}`);
+    expect(instructions).toContain(`# Catalog: ${c2.id}`);
+  });
+
+  describe('4. Multi-catalog validation, rules, and examples', () => {
+    it('rejects duplicate catalog IDs with A2uiCatalogError', () => {
+      const c1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      expect(() => new ExpressPromptGenerator([c1, c1])).toThrow(A2uiCatalogError);
+    });
+
+    it('rejects multiple v0.9 catalogs with A2uiCatalogError', () => {
+      const schema1 = JSON.parse(
+        fs.readFileSync(
+          path.join(__dirname, '../../../../../../../catalogs/basic/v0_9/catalog.json'),
+          'utf8',
+        ),
+      );
+      const schema2 = {...schema1, catalogId: 'custom/v09-second'};
+      const c1 = catalogFromTestDocument(schema1);
+      const c2 = catalogFromTestDocument(schema2);
+      expect(() => new ExpressPromptGenerator([c1, c2])).toThrow(A2uiCatalogError);
+    });
+
+    it('generates Multiple Catalogs rules when 2 disjoint v1.0 catalogs are active', () => {
+      const c1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const c2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const generator = new ExpressPromptGenerator([c1, c2]);
+      const rules = generator.generateBaseRules();
+
+      expect(rules).toContain('## Multiple Catalogs');
+      expect(rules).toContain(
+        'Several component catalogs are active. Each is identified by its catalog ID, and the signatures below are grouped by catalog:',
+      );
+      expect(rules).toContain(`- \`${c1.id}\``);
+      expect(rules).toContain(`- \`${c2.id}\``);
+      expect(rules).toContain(
+        '16. A surface has no catalog of its own: do not name a catalog on a `surface` line.',
+      );
+      expect(rules).toContain(`    widget = ComponentName(..., catalogId="${c2.id}")`);
+      expect(rules).toContain(`    action = functionName(..., catalogId="${c2.id}")`);
+      expect(rules).toContain(`    ?checkName(..., {catalogId: "${c2.id}"})`);
+      expect(rules).not.toContain('These names are defined in several catalogs');
+    });
+
+    it('generates Multiple Catalogs rules with sorted shared names when overlapping v1.0 catalogs are active', () => {
+      const c1 = catalogFromTestDocument({
+        catalogId: 'cat/one',
+        protocolVersion: '1.0',
+        components: {
+          Zebra: {
+            type: 'object',
+            properties: {component: {const: 'Zebra'}},
+            required: ['component'],
+          },
+          Alpha: {
+            type: 'object',
+            properties: {component: {const: 'Alpha'}},
+            required: ['component'],
+          },
+        },
+        functions: {
+          zFunc: {
+            type: 'object',
+            properties: {call: {const: 'zFunc'}, returnType: {const: 'boolean'}},
+          },
+          aFunc: {
+            type: 'object',
+            properties: {call: {const: 'aFunc'}, returnType: {const: 'boolean'}},
+          },
+        },
+      });
+      const c2 = catalogFromTestDocument({
+        catalogId: 'cat/two',
+        protocolVersion: '1.0',
+        components: {
+          Zebra: {
+            type: 'object',
+            properties: {component: {const: 'Zebra'}},
+            required: ['component'],
+          },
+          Alpha: {
+            type: 'object',
+            properties: {component: {const: 'Alpha'}},
+            required: ['component'],
+          },
+        },
+        functions: {
+          zFunc: {
+            type: 'object',
+            properties: {call: {const: 'zFunc'}, returnType: {const: 'boolean'}},
+          },
+          aFunc: {
+            type: 'object',
+            properties: {call: {const: 'aFunc'}, returnType: {const: 'boolean'}},
+          },
+        },
+      });
+      const generator = new ExpressPromptGenerator([c1, c2]);
+      const rules = generator.generateBaseRules();
+
+      expect(rules).toContain('## Multiple Catalogs');
+      expect(rules).toContain(
+        [
+          'These names are defined in several catalogs and need a `catalogId`:',
+          '- Component `Alpha`: `cat/one`, `cat/two`',
+          '- Component `Zebra`: `cat/one`, `cat/two`',
+          '- Function `aFunc`: `cat/one`, `cat/two`',
+          '- Function `zFunc`: `cat/one`, `cat/two`',
+        ].join('\n'),
+      );
+    });
+
+    it('renders multi-catalog and multi-turn examples across active catalogs', () => {
+      const c1 = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const c2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const turn1: AgentToRendererMessage[] = [
+        {
+          version: '1.0',
+          createSurface: {
+            surfaceId: 's1',
+            catalogId: 'conformance/simplified',
+          },
+        } as AgentToRendererMessage,
+        {
+          version: '1.0',
+          updateComponents: {
+            surfaceId: 's1',
+            components: [{id: 'root', component: 'Text', text: 'Hello'}],
+          },
+        } as AgentToRendererMessage,
+      ];
+      const turn2: AgentToRendererMessage[] = [
+        {
+          version: '1.0',
+          createSurface: {
+            surfaceId: 's1',
+            catalogId: 'conformance/custom',
+          },
+        } as AgentToRendererMessage,
+        {
+          version: '1.0',
+          updateComponents: {
+            surfaceId: 's1',
+            components: [{id: 'root', component: 'Chart', values: [1, 2, 3]}],
+          },
+        } as AgentToRendererMessage,
+      ];
+      const generator = new ExpressPromptGenerator([c1, c2], {
+        [c1.id]: [turn1, turn2],
+      });
+      const snippet = generator.generate();
+
+      expect(snippet).toContain('surface("s1")');
+      expect(snippet).toContain('root = Text("Hello")');
+      expect(snippet).toContain('root = Chart([1, 2, 3])');
+    });
+
+    it('decompiles catalog instructions, keyed examples, and markdown examples with the catalog as default when 2+ catalogs are active', () => {
+      const c1Doc = {
+        catalogId: 'conformance/cat_one',
+        protocolVersion: '1.0',
+        instructions:
+          'Instruction example:\n```json\n' +
+          JSON.stringify([
+            {version: '1.0', createSurface: {surfaceId: 'inst_s'}},
+            {
+              version: '1.0',
+              updateComponents: {
+                surfaceId: 'inst_s',
+                components: [{id: 'root', component: 'Label', text: 'FromInstructions'}],
+              },
+            },
+          ]) +
+          '\n```',
+        components: {
+          Label: {
+            type: 'object',
+            properties: {
+              component: {const: 'Label'},
+              text: {type: 'string'},
+            },
+            required: ['component', 'text'],
+          },
+        },
+        functions: {},
+      };
+      const c1 = catalogFromTestDocument(c1Doc);
+      const c2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+
+      const keyedMessages = [
+        {version: '1.0', createSurface: {surfaceId: 'keyed_s'}},
+        {
+          version: '1.0',
+          updateComponents: {
+            surfaceId: 'keyed_s',
+            components: [{id: 'root', component: 'Label', text: 'FromKeyedExample'}],
+          },
+        },
+      ] as unknown as AgentToRendererMessage[];
+
+      const markdownExample =
+        'Markdown example:\n```json\n' +
+        JSON.stringify([
+          {
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 'md_s',
+              components: [{id: 'root', component: 'Chart', values: [4, 5]}],
+            },
+          },
+        ]) +
+        '\n```';
+
+      const generator = new ExpressPromptGenerator([c1, c2], {
+        [c1.id]: keyedMessages,
+        [c2.id]: markdownExample,
+      });
+      const snippet = generator.generate();
+
+      expect(snippet).not.toContain('```json');
+      expect(snippet).toContain('root = Label("FromInstructions")');
+      expect(snippet).toContain('root = Label("FromKeyedExample")');
+      expect(snippet).toContain('root = Chart([4, 5])');
+    });
+
+    it('emits the standalone call rule listing only agent-callable functions in v1.0', () => {
+      const simplified = loadConformanceCatalog('simplified_catalog_v1_0.json');
+      const agentFns = loadConformanceCatalog('agent_functions_catalog_v1_0.json');
+      const rules = new ExpressPromptGenerator([simplified, agentFns]).generateBaseRules();
+      expect(rules).toContain(
+        'Only these functions can be called this way: `notify`, `record`, `peek`.',
+      );
+      expect(rules).not.toContain('`formatString`');
+      expect(rules).not.toContain('`openUrl`');
+      expect(rules).not.toContain('`required`');
+
+      const withoutCall = new ExpressPromptGenerator([simplified, agentFns], undefined, [
+        'createSurface',
+        'updateComponents',
+      ]).generateBaseRules();
+      expect(withoutCall).not.toContain('Only these functions can be called this way');
+    });
+
+    it('numbers multi-catalog rules sequentially alongside standalone function call rules and allowedMessages', () => {
+      const cat1 = loadConformanceCatalog('agent_functions_catalog_v1_0.json');
+      const cat2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const rules = new ExpressPromptGenerator([cat1, cat2]).generateBaseRules();
+      const numbers = [...rules.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1]));
+      expect(numbers).toEqual(Array.from({length: numbers.length}, (_, i) => i + 1));
+      expect(rules).toContain('## Multiple Catalogs');
+      expect(rules).toContain(
+        'Only these functions can be called this way: `notify`, `record`, `peek`.',
+      );
+
+      const filtered = new ExpressPromptGenerator([cat1, cat2], undefined, [
+        'createSurface',
+        'updateComponents',
+      ]).generateBaseRules();
+      const filteredNumbers = [...filtered.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1]));
+      expect(filteredNumbers).toEqual(
+        Array.from({length: filteredNumbers.length}, (_, i) => i + 1),
+      );
+      expect(filtered).toContain('## Multiple Catalogs');
+      expect(filtered).not.toContain('Only these functions can be called this way');
+      expect(filtered).not.toContain('deleteSurface(');
+    });
+
+    it('stamps @catalogId on defaultless v1.0 example components with a custom catalogId property without polluting updateDataModel', () => {
+      const cat1 = catalogFromTestDocument({
+        catalogId: 'https://example.com/cat1.json',
+        protocolVersion: '1.0',
+        components: {
+          CatalogBadge: {
+            type: 'object',
+            properties: {
+              component: {const: 'CatalogBadge'},
+              catalogId: {type: 'string'},
+            },
+            required: ['component', 'catalogId'],
+          },
+        },
+      });
+      const cat2 = loadConformanceCatalog('custom_catalog_v1_0.json');
+      const examples: Record<string, AgentToRendererMessage[]> = {
+        [cat1.id]: [
+          {
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 's_no_create',
+              components: [
+                {
+                  id: 'root',
+                  component: 'CatalogBadge',
+                  catalogId: 'custom-prop-val',
+                },
+              ],
+            },
+          },
+          {
+            version: '1.0',
+            updateDataModel: {
+              surfaceId: 's_no_create',
+              path: '/info',
+              value: {component: 'NotAComponent'},
+            },
+          },
+        ] as unknown as AgentToRendererMessage[],
+      };
+      const snippet = new ExpressPromptGenerator([cat1, cat2], examples).generate();
+      expect(snippet).toContain('root = CatalogBadge("custom-prop-val")');
+      expect(snippet).toContain('$/info = {component: "NotAComponent"}');
+      expect(snippet).not.toContain('@catalogId');
+    });
+
+    it('introspects oneOf and anyOf unions for object and array-of-objects property details', () => {
+      const cat = catalogFromTestDocument({
+        catalogId: 'https://example.com/charts.json',
+        protocolVersion: '1.0',
+        components: {
+          LineChart: {
+            type: 'object',
+            description: 'Renders a line chart.',
+            properties: {
+              component: {const: 'LineChart'},
+              series: {
+                description:
+                  'Array of data series, where each series represents a package or metric line.',
+                oneOf: [
+                  {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: {type: 'string', description: 'Name of the series'},
+                        color: {type: 'string', description: 'Hex color code'},
+                        data: {
+                          type: 'array',
+                          description: 'Points along the line',
+                          items: {
+                            type: 'object',
+                            properties: {
+                              date: {type: 'string'},
+                              value: {type: 'number'},
+                            },
+                            required: ['value'],
+                          },
+                        },
+                      },
+                      required: ['name', 'data'],
+                    },
+                  },
+                  {
+                    $ref: 'common_types.json#/$defs/DataBinding',
+                  },
+                ],
+              },
+              points: {
+                anyOf: [
+                  {
+                    $ref: 'common_types.json#/$defs/DataBinding',
+                  },
+                  {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/PointItem',
+                    },
+                  },
+                ],
+              },
+              config: {
+                description: 'Chart configuration object.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      showLegend: {type: 'boolean', description: 'Whether to show the legend'},
+                      yAxisLabel: {type: 'string'},
+                    },
+                  },
+                  {
+                    $ref: 'common_types.json#/$defs/DataBinding',
+                  },
+                ],
+              },
+              center: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      lat: {type: 'number'},
+                      lng: {type: 'number'},
+                    },
+                  },
+                  {
+                    $ref: 'common_types.json#/$defs/DataBinding',
+                  },
+                ],
+              },
+            },
+            required: ['component', 'series'],
+          },
+        },
+        $defs: {
+          PointItem: {
+            type: 'object',
+            properties: {
+              x: {type: 'number', description: 'X coordinate'},
+              y: {type: 'number', description: 'Y coordinate'},
+            },
+            required: ['x', 'y'],
+          },
+        },
+      });
+
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).toContain(
+        '• LineChart(series, points?, config?, center?)\n' +
+          '  - Description: Renders a line chart.\n' +
+          '  - series: Array of data series, where each series represents a package or metric line.\n' +
+          '    List of maps keys:\n' +
+          '    * name - Name of the series\n' +
+          '    * color - Hex color code\n' +
+          '    * data - Points along the line\n' +
+          '  - points: List of maps with keys:\n' +
+          '    * x - X coordinate\n' +
+          '    * y - Y coordinate\n' +
+          '  - config: Chart configuration object.\n' +
+          '    Map keys:\n' +
+          '    * showLegend - Whether to show the legend\n' +
+          '    * yAxisLabel\n' +
+          '  - center: Map with keys:\n' +
+          '    * lat\n' +
+          '    * lng',
+      );
+    });
+
+    it('handles locally flattened wire envelopes, allOf composition, local enum $defs, and local $ref aliases to common_types', () => {
+      const cat = catalogFromTestDocument({
+        catalogId: 'https://example.com/flattened.json',
+        protocolVersion: '1.0',
+        components: {
+          CompositeWidget: {
+            type: 'object',
+            description: 'Widget exercising flattened common_types and allOf schemas.',
+            properties: {
+              component: {const: 'CompositeWidget'},
+              title: {
+                description: 'Display title.',
+                $ref: '#/$defs/common_types_DynamicString',
+              },
+              iconName: {
+                description: 'Icon identifier.',
+                oneOf: [
+                  {$ref: '#/$defs/StandardIconEnum'},
+                  {
+                    type: 'object',
+                    properties: {
+                      svgPath: {type: 'string'},
+                    },
+                  },
+                ],
+              },
+              settings: {
+                description: 'Merged settings object.',
+                allOf: [
+                  {$ref: '#/$defs/BaseSettings'},
+                  {
+                    type: 'object',
+                    properties: {
+                      theme: {type: 'string', description: 'Color theme'},
+                    },
+                  },
+                ],
+              },
+              rows: {
+                type: 'array',
+                items: {
+                  allOf: [
+                    {$ref: '#/$defs/BaseRow'},
+                    {
+                      properties: {
+                        badge: {type: 'string', description: 'Optional row badge'},
+                      },
+                    },
+                  ],
+                },
+              },
+              onTap: {
+                $ref: '#/$defs/LocalActionAlias',
+              },
+              content: {
+                $ref: '#/$defs/LocalChildAlias',
+              },
+            },
+            required: ['component', 'title'],
+          },
+        },
+        $defs: {
+          common_types_DataBinding: {
+            type: 'object',
+            properties: {
+              '@path': {type: 'string'},
+            },
+            required: ['@path'],
+          },
+          common_types_FunctionCall: {
+            type: 'object',
+            properties: {
+              '@call': {type: 'string'},
+              args: {type: 'object'},
+              returnType: {type: 'string'},
+            },
+            required: ['@call'],
+          },
+          common_types_DynamicString: {
+            oneOf: [
+              {$ref: '#/$defs/common_types_DataBinding'},
+              {
+                allOf: [
+                  {$ref: '#/$defs/common_types_FunctionCall'},
+                  {properties: {returnType: {const: 'string'}}},
+                ],
+              },
+              {
+                allOf: [
+                  {$ref: 'common_types.json#/$defs/FunctionCall'},
+                  {properties: {returnType: {const: 'string'}}},
+                ],
+              },
+              {type: 'string'},
+            ],
+          },
+          StandardIconEnum: {
+            type: 'string',
+            enum: ['home', 'search', 'settings'],
+          },
+          BaseSettings: {
+            type: 'object',
+            properties: {
+              compact: {type: 'boolean', description: 'Use compact spacing'},
+            },
+          },
+          BaseRow: {
+            type: 'object',
+            properties: {
+              id: {type: 'string', description: 'Row identifier'},
+            },
+          },
+          LocalActionAlias: {
+            $ref: 'common_types.json#/$defs/Action',
+          },
+          LocalChildAlias: {
+            $ref: 'common_types.json#/$defs/ComponentId',
+          },
+        },
+      });
+
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).toContain(
+        '• CompositeWidget(title, iconName? (static), settings? (static), rows? (static), onTap? (static), content? (component ID))\n' +
+          '  - Description: Widget exercising flattened common_types and allOf schemas.\n' +
+          '  - title: Display title.\n' +
+          "  - iconName: Icon identifier. Must be one of: 'home', 'search', 'settings'\n" +
+          '  - settings: Merged settings object.\n' +
+          '    Map keys:\n' +
+          '    * compact - Use compact spacing\n' +
+          '    * theme - Color theme\n' +
+          '  - rows: List of maps with keys:\n' +
+          '    * id - Row identifier\n' +
+          '    * badge - Optional row badge',
+      );
+      expect(instructions).not.toContain('@path');
+      expect(instructions).not.toContain('@call');
+      expect(instructions).not.toContain('returnType');
+      expect(instructions).not.toContain('svgPath');
+    });
+
+    it('preserves domain map keys with path or primitive event, annotates flattened actions, and handles cyclic $defs', () => {
+      const cat = catalogFromTestDocument({
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        catalogId: 'test/domain_maps_and_cycles',
+        protocolVersion: '1.0',
+        components: {
+          FileLogWidget: {
+            type: 'object',
+            properties: {
+              component: {const: 'FileLogWidget'},
+              file: {
+                type: 'object',
+                properties: {
+                  path: {type: 'string', description: 'File path'},
+                },
+              },
+              log: {
+                type: 'object',
+                properties: {
+                  event: {type: 'string', description: 'Log event name'},
+                },
+                required: ['event'],
+              },
+              onFlatTap: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      event: {
+                        type: 'object',
+                        properties: {name: {type: 'string'}},
+                        required: ['name'],
+                      },
+                    },
+                    required: ['event'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      functionCall: {
+                        type: 'object',
+                        properties: {'@call': {type: 'string'}},
+                        required: ['@call'],
+                      },
+                    },
+                    required: ['functionCall'],
+                  },
+                ],
+              },
+              node: {$ref: '#/$defs/CycleNode'},
+            },
+            required: ['component'],
+          },
+        },
+        $defs: {
+          CycleNode: {
+            oneOf: [{$ref: '#/$defs/CycleNode'}, {type: 'string'}],
+          },
+        },
+      });
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).toContain(
+        '• FileLogWidget(file? (static), log? (static), onFlatTap? (static), node? (static))',
+      );
+      expect(instructions).toContain('* path - File path');
+      expect(instructions).toContain('* event - Log event name');
+      expect(instructions).not.toContain('functionCall');
+    });
+
+    it('handles cyclic allOf $defs without stack overflow', () => {
+      const cat = catalogFromTestDocument({
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        catalogId: 'test/cyclic_allof',
+        protocolVersion: '1.0',
+        components: {
+          CyclicAllOfWidget: {
+            type: 'object',
+            properties: {
+              component: {const: 'CyclicAllOfWidget'},
+              node: {$ref: '#/$defs/SelfAllOf'},
+            },
+            required: ['component'],
+          },
+        },
+        $defs: {
+          SelfAllOf: {
+            allOf: [{$ref: '#/$defs/SelfAllOf'}, {type: 'string'}],
+          },
+        },
+      });
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).toContain('• CyclicAllOfWidget(node? (static))');
+    });
+
+    it('treats inline (non-$ref) allOf wire-envelope branches as wire envelopes', () => {
+      const cat = catalogFromTestDocument({
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        catalogId: 'test/inline_allof_wire',
+        protocolVersion: '1.0',
+        components: {
+          InlineAllOfWireWidget: {
+            type: 'object',
+            properties: {
+              component: {const: 'InlineAllOfWireWidget'},
+              label: {
+                allOf: [
+                  {
+                    type: 'object',
+                    properties: {'@path': {type: 'string'}},
+                    required: ['@path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {extra: {type: 'string'}},
+                  },
+                ],
+              },
+            },
+            required: ['component'],
+          },
+        },
+      });
+      const instructions = new ExpressPromptGenerator([cat]).generateCatalogInstructions(cat);
+      expect(instructions).toContain('• InlineAllOfWireWidget(label?)');
+      expect(instructions).not.toContain('Map with keys:');
+    });
+  });
+});
