@@ -1,3 +1,6 @@
+> **Maintained by [Chaitanya Dhamdhere](https://github.com/chaitu0608)** as part of [Agent Stack](https://github.com/chaitu0608/agent-stack).
+> Swarm guide: [AGENT-STACK.md](AGENT-STACK.md) · Upstream: [google/A2UI](https://github.com/google/A2UI) · License: Apache-2.0
+
 # A2UI
 
 **Build delightful, fast, reliable agentic experiences**
